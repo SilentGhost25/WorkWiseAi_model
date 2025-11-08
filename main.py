@@ -6,7 +6,6 @@ from werkzeug.security import generate_password_hash, check_password_hash
 from functools import wraps
 import requests
 from dotenv import load_dotenv
-from scheduler import start_scheduler
 from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer
 from reportlab.lib.styles import getSampleStyleSheet
 load_dotenv()   # will read .env in project root
@@ -455,6 +454,7 @@ def init_db():
                 for j in range(1, 4)
             ]
             db.session.add(emp)
+            db.session.flush()
             # Generate 6 months of historical performance
             from random import randint, choice
             from datetime import datetime, timedelta
@@ -1341,11 +1341,23 @@ def complete_goal():
 @app.route("/api/performance_trend")
 @login_required
 def performance_trend():
-    employees = Employee.query.order_by(Employee.performance_score.desc()).limit(10).all()
+    user = User.query.get(session["user_id"])
+
+    # Only get employees that belong to this manager
+    employees = Employee.query.filter_by(manager_id=user.id).order_by(Employee.performance_score.desc()).limit(10).all()
+
+    # Prevent empty chart crash
+    if not employees:
+        return jsonify({
+            "labels": ["No Data"],
+            "scores": [0],
+            "commits": [0]
+        })
+
     return jsonify({
         "labels": [e.name for e in employees],
-        "scores": [e.performance_score for e in employees],
-        "commits": [e.commits for e in employees]
+        "scores": [e.performance_score or 0 for e in employees],
+        "commits": [e.commits or 0 for e in employees]
     })
 
 
@@ -1359,6 +1371,10 @@ if __name__ == "__main__":
         if not os.path.exists(os.path.join(BASE_DIR, "workwise.db")):
             init_db()
         else:
-            print("ℹ️  Database already exists. Delete 'workwise.db' to reinitialize.")
-        start_scheduler()  # ← Start the automation scheduler
+            print("ℹ️  Database already exists. Tables verified.")
+
+    # ✅ Import scheduler *after* app + models are defined
+    from scheduler import start_scheduler
+    start_scheduler(app)
+
     app.run(debug=True)
