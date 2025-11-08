@@ -1,3 +1,8 @@
+requests
+torch
+openpyxl
+reportlab
+apscheduler
 # ==========================================
 # WorkWise AI - Requirements
 # ==========================================

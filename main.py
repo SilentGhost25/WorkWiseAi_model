@@ -6,13 +6,18 @@ from werkzeug.security import generate_password_hash, check_password_hash
 from functools import wraps
 import requests
 from dotenv import load_dotenv
+from scheduler import start_scheduler
+from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer
+from reportlab.lib.styles import getSampleStyleSheet
 load_dotenv()   # will read .env in project root
-
 # local ai imports
 from ai_local.ingest_local import ingest_text
 from ai_local.embeddings_local import embed_texts
 from ai_local.vectorstore_local import query as chroma_query
 from ai_local.rag_agent import ask as rag_ask
+import torch
+from flask import send_file
+from openpyxl import Workbook
 
 # ==========================
 # AI CONFIGURATION
@@ -36,6 +41,35 @@ app.config['SQLALCHEMY_TRACK_MODIFICATIONS'] = False
 # Add route to ingest content for an employee (POST)
 @app.route("/ai/ingest_local", methods=["POST"])
 def ai_ingest_local():
+
+
+    model = torch.load("employee_performance_predictor.pt")
+
+    def get_ai_insights_for_employee(employee_id):
+        history = PerformanceHistory.query.filter_by(employee_id=employee_id).order_by(PerformanceHistory.month).all()
+
+        if len(history) < 3:
+            return "Not enough data to analyze."
+
+        recent = history[-3:]  # last 3 months trend
+        avg_score = sum(h.performance_score for h in recent) / 3
+        avg_commits = sum(h.commits for h in recent) / 3
+
+        # Promotion heuristic logic
+        if avg_score >= 90 and avg_commits >= 70:
+            verdict = "Strong candidate for promotion. Consistent high output."
+        elif avg_score >= 75:
+            verdict = "Solid performance. Recommend mentorship or project leadership role."
+        else:
+            verdict = "Needs structured improvement plan and manager support."
+
+        return {
+            "employee_id": employee_id,
+            "avg_score": round(avg_score, 2),
+            "avg_commits": round(avg_commits, 2),
+            "promotion_recommendation": verdict
+        }
+
     """
     POST JSON: { "employee_id": "...", "source": "...", "content": "...", "extra_meta": {...} }
     """
@@ -228,6 +262,47 @@ class Bonus(db.Model):
     month = db.Column(db.String(20))
     employee_id = db.Column(db.Integer, db.ForeignKey('employees.id'), nullable=False)
 
+class PerformanceHistory(db.Model):
+    __tablename__ = 'performance_history'
+    id = db.Column(db.Integer, primary_key=True)
+    employee_id = db.Column(db.Integer, db.ForeignKey('employees.id'), nullable=False)
+    month = db.Column(db.String(20))  # e.g. "2025-11"
+    commits = db.Column(db.Integer)
+    performance_score = db.Column(db.Integer)
+    work_hours = db.Column(db.Integer)
+    bonus = db.Column(db.Float)
+    created_at = db.Column(db.DateTime, default=datetime.utcnow)
+
+    employee = db.relationship('Employee', backref='history')
+
+
+from datetime import datetime
+
+def record_monthly_history(employee):
+    # Format month key like "2025-11"
+    month_key = datetime.utcnow().strftime("%Y-%m")
+
+    existing = PerformanceHistory.query.filter_by(employee_id=employee.id, month=month_key).first()
+    if existing:
+        return  # Already recorded this month
+
+    try:
+        entry = PerformanceHistory(
+            employee_id=employee.id,
+            month=month_key,
+            commits=employee.commits or 0,
+            performance_score=employee.performance_score or 0,
+            work_hours=int(employee.work_logs.split()[0]) if employee.work_logs else 40,
+            bonus=0  # optional; replace if you track monthly bonuses
+        )
+        db.session.add(entry)
+        db.session.commit()
+        print(f"✅ Added history entry for {employee.name} for {month_key}")
+    except Exception as e:
+        print("Error recording monthly history:", e)
+
+
+
 
 class LeadershipActivity(db.Model):
     id = db.Column(db.Integer, primary_key=True)
@@ -380,6 +455,21 @@ def init_db():
                 for j in range(1, 4)
             ]
             db.session.add(emp)
+            # Generate 6 months of historical performance
+            from random import randint, choice
+            from datetime import datetime, timedelta
+            months_back = 6
+            for m in range(months_back):
+                fake_month = (datetime.utcnow().replace(day=1) - timedelta(days=30 * m)).strftime("%Y-%m")
+                history = PerformanceHistory(
+                    employee_id=emp.id,
+                    month=fake_month,
+                    commits=randint(40, 100),
+                    performance_score=randint(55, 100),
+                    work_hours=randint(35, 50),
+                    bonus=choice([0, 0, 0, 1000, 2000])  # occasional bonus
+                )
+                db.session.add(history)
 
         db.session.commit()
         print("✅ 50 employees created.")
@@ -598,6 +688,9 @@ def your_dashboard():
     else:
         # Employee's personal dashboard
         employee = Employee.query.filter_by(user_id=user.id).first()
+
+        # Automatically log this month's performance
+        record_monthly_history(employee)
 
         if not employee:
             employee = Employee(
@@ -1112,6 +1205,27 @@ def submit_work():
         return jsonify({"status": "error", "message": "Failed to post. Please try again."}), 500
 
 
+
+
+
+@app.route("/export/excel")
+@login_required
+def export_excel():
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "Performance Report"
+
+    ws.append(["Name", "Score", "Commits", "Work Hours", "Department"])
+    employees = Employee.query.all()
+
+    for e in employees:
+        ws.append([e.name, e.performance_score, e.commits, e.work_logs, e.department])
+
+    filename = "performance_report.xlsx"
+    wb.save(filename)
+    return send_file(filename, as_attachment=True)
+
+
 @app.route('/goals')
 @login_required
 def goals_management():
@@ -1142,6 +1256,28 @@ def goals_management():
         completed_goals=completed_goals,
         all_employees=all_employees
     )
+
+
+@app.route("/export/pdf")
+@login_required
+def export_pdf():
+    filename = "performance_report.pdf"
+    doc = SimpleDocTemplate(filename)
+    styles = getSampleStyleSheet()
+    content = []
+
+    content.append(Paragraph("Employee Performance Report", styles['Title']))
+    content.append(Spacer(1, 12))
+
+    employees = Employee.query.all()
+    for e in employees:
+        line = f"{e.name} — Score: {e.performance_score} — Commits: {e.commits} — Hours: {e.work_logs}"
+        content.append(Paragraph(line, styles['Normal']))
+        content.append(Spacer(1, 8))
+
+    doc.build(content)
+    return send_file(filename, as_attachment=True)
+
 
 
 @app.route('/assign_goal', methods=['POST'])
@@ -1202,6 +1338,17 @@ def complete_goal():
         print(f"Error completing goal: {str(e)}")
         return jsonify({"success": False, "message": f"Server error: {str(e)}"}), 500
 
+@app.route("/api/performance_trend")
+@login_required
+def performance_trend():
+    employees = Employee.query.order_by(Employee.performance_score.desc()).limit(10).all()
+    return jsonify({
+        "labels": [e.name for e in employees],
+        "scores": [e.performance_score for e in employees],
+        "commits": [e.commits for e in employees]
+    })
+
+
 
 # ==========================
 # RUN APP
@@ -1213,4 +1360,5 @@ if __name__ == "__main__":
             init_db()
         else:
             print("ℹ️  Database already exists. Delete 'workwise.db' to reinitialize.")
+        start_scheduler()  # ← Start the automation scheduler
     app.run(debug=True)
